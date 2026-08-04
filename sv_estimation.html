@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+<meta charset="UTF-8">
+<title>Bayesian Stochastic Volatility Estimation</title>
+    <style>
+  body { font-family: Georgia, serif; max-width: 900px; margin: 40px auto;
+         padding: 0 20px; line-height: 1.6; color: #222; }
+  h1 { font-size: 1.6em; border-bottom: 2px solid #333; padding-bottom: 8px; }
+  h2 { font-size: 1.2em; margin-top: 2em; color: #444; }
+  p.summary { color: #444; font-size: 0.98em; }
+  table { border-collapse: collapse; width: 100%; margin-top: 10px; }
+  th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: right; }
+  th { background: #f5f5f5; }
+  td:first-child, th:first-child { text-align: left; }
+  img { max-width: 100%; border: 1px solid #ddd; border-radius: 4px; margin-top: 10px; }
+  pre { background: #f5f5f5; border: 1px solid #ddd; border-radius: 4px;
+        padding: 16px; overflow-x: auto; font-family: Menlo, Consolas, monospace;
+        font-size: 0.85em; line-height: 1.45; }
+  .meta { color: #888; font-size: 0.85em; margin-top: -8px; }
+</style>
+</head>
+<body>
+<h1>Bayesian Stochastic Volatility Estimation</h1>
+<p class="meta">Julia 1.12.6 &middot; generated 2026-08-03T18:47:44.335</p>
+    <p class="summary">
+Asset return volatility is latent, time-varying, and persistent. This
+model treats log-volatility as its own AR(1) process driving return
+variance, estimated jointly with its governing parameters via
+Metropolis-within-Gibbs MCMC: single-site updates for the latent
+volatility path, and random-walk Metropolis updates for persistence,
+    long-run level, and volatility-of-volatility.
+</p>
+<h2>Diagnostic Dashboard</h2>
+<img src="sv_dashboard.png" alt="SV diagnostic dashboard">
+<h2>Posterior Summary</h2>
+<table>
+<tr><th>Parameter</th><th>True Value</th><th>Posterior Mean</th><th>2.5% CI</th><th>97.5% CI</th></tr>
+<tr><td>mu</td><td>-1.0</td><td>-0.9028</td><td>-1.0218</td><td>-0.775</td></tr>
+<tr><td>phi</td><td>0.95</td><td>0.4236</td><td>0.1462</td><td>0.7453</td></tr>
+<tr><td>sigma_eta</td><td>0.15</td><td>0.4217</td><td>0.3151</td><td>0.5572</td></tr>
+</table>
+<h2>Source Code</h2>
+<pre><code>using Random
+using Statistics
+using Plots
+using Dates
+
+struct SVParams
+    mu::Float64
+    phi::Float64
+        sigma_eta::Float64
+end
+
+struct SVData
+    r::Vector{Float64}
+        h_true::Vector{Float64}
+end
+
+struct SVChain
+    mu_draws::Vector{Float64}
+    phi_draws::Vector{Float64}
+    sigmaeta_draws::Vector{Float64}
+        h_mean::Vector{Float64}
+end
+
+logpdf_normal(x,m,s)=-0.5*log(2*pi)-log(s)-0.5*((x-m)/s)^2
+
+function simulate_sv(n::Int,params::SVParams;seed::Int=1)
+    rng=MersenneTwister(seed)
+        h=zeros(n)
+    r=zeros(n)
+    h[1]=params.mu+(params.sigma_eta/sqrt(1-params.phi^2))*randn(rng)
+        r[1]=exp(h[1]/2)*randn(rng)
+            for t in 2:n
+        h[t]=params.mu+params.phi*(h[t-1]-params.mu)+params.sigma_eta*randn(rng)
+                r[t]=exp(h[t]/2)*randn(rng)
+    end
+    return SVData(r,h)
+end
+
+function log_h_local(h_t,h_prev,h_next,r_t,mu,phi,sigma_eta;is_first=false,is_last=false)
+    ll=-0.5*h_t-0.5*r_t^2*exp(-h_t)
+    if is_first
+            s1=sigma_eta/sqrt(1-phi^2)
+        ll+=logpdf_normal(h_t,mu,s1)
+            else
+        ll+=logpdf_normal(h_t,mu+phi*(h_prev-mu),sigma_eta)
+            end
+    if !is_last
+        ll+=logpdf_normal(h_next,mu+phi*(h_t-mu),sigma_eta)
+            end
+    return ll
+end
+
+function log_path_density(h,mu,phi,sigma_eta)
+    n=length(h)
+    s1=sigma_eta/sqrt(1-phi^2)
+        ll=logpdf_normal(h[1],mu,s1)
+    for t in 2:n
+        ll+=logpdf_normal(h[t],mu+phi*(h[t-1]-mu),sigma_eta)
+    end
+    return ll
+end
+
+function update_h!(h,r,mu,phi,sigma_eta,tune,rng)
+    n=length(h)
+    for t in 1:n
+        h_prev=t==1 ? 0.0 : h[t-1]
+        h_next=t==n ? 0.0 : h[t+1]
+        is_first=t==1
+                is_last=t==n
+        prop=h[t]+tune*randn(rng)
+        cur_ll=log_h_local(h[t],h_prev,h_next,r[t],mu,phi,sigma_eta;is_first=is_first,is_last=is_last)
+                prop_ll=log_h_local(prop,h_prev,h_next,r[t],mu,phi,sigma_eta;is_first=is_first,is_last=is_last)
+                        if log(rand(rng))&lt;prop_ll-cur_ll
+                                    h[t]=prop
+        end
+    end
+end
+
+function update_mu(h,mu,phi,sigma_eta,tune,rng;prior_sd=5.0)
+    prop=mu+tune*randn(rng)
+        diff=log_path_density(h,prop,phi,sigma_eta)-log_path_density(h,mu,phi,sigma_eta)
+            diff+=logpdf_normal(prop,0.0,prior_sd)-logpdf_normal(mu,0.0,prior_sd)
+                return log(rand(rng))&lt;diff ? prop : mu
+end
+
+function update_phi(h,mu,phi,sigma_eta,tune,rng)
+    prop=phi+tune*randn(rng)
+    if abs(prop)&gt;=0.999
+            return phi
+    end
+    diff=log_path_density(h,mu,prop,sigma_eta)-log_path_density(h,mu,phi,sigma_eta)
+        return log(rand(rng))&lt;diff ? prop : phi
+end
+
+function update_sigma_eta(h,mu,phi,sigma_eta,tune,rng;prior_scale=1.0)
+    logsig=log(sigma_eta)+tune*randn(rng)
+    prop=exp(logsig)
+        diff=log_path_density(h,mu,phi,prop)-log_path_density(h,mu,phi,sigma_eta)
+            diff+=(-0.5*(prop/prior_scale)^2)-(-0.5*(sigma_eta/prior_scale)^2)
+                diff+=logsig-log(sigma_eta)
+                    return log(rand(rng))&lt;diff ? prop : sigma_eta
+end
+
+function run_mcmc(r::Vector{Float64};n_iter=3000,burn=1000,seed=42,
+                   tune_h=0.5,tune_mu=0.1,tune_phi=0.03,tune_sigma=0.1)
+                       rng=MersenneTwister(seed)
+    n=length(r)
+    h=fill(log(var(r)+1e-6),n)
+        mu=log(var(r)+1e-6)
+            phi=0.9
+    sigma_eta=0.2
+    mu_draws=Float64[]
+    phi_draws=Float64[]
+    sigmaeta_draws=Float64[]
+    h_sum=zeros(n)
+    n_kept=0
+    for it in 1:n_iter
+        update_h!(h,r,mu,phi,sigma_eta,tune_h,rng)
+                mu=update_mu(h,mu,phi,sigma_eta,tune_mu,rng)
+        phi=update_phi(h,mu,phi,sigma_eta,tune_phi,rng)
+        sigma_eta=update_sigma_eta(h,mu,phi,sigma_eta,tune_sigma,rng)
+                if it&gt;burn
+            push!(mu_draws,mu)
+            push!(phi_draws,phi)
+            push!(sigmaeta_draws,sigma_eta)
+                        h_sum.+=h
+            n_kept+=1
+        end
+    end
+    return SVChain(mu_draws,phi_draws,sigmaeta_draws,h_sum./n_kept)
+end
+
+function posterior_summary(chain::SVChain,params::SVParams)
+    rows=[
+            (parameter="mu",true_value=params.mu,
+         post_mean=mean(chain.mu_draws),
+                  ci_low=quantile(chain.mu_draws,0.025),
+         ci_high=quantile(chain.mu_draws,0.975)),
+        (parameter="phi",true_value=params.phi,
+         post_mean=mean(chain.phi_draws),
+         ci_low=quantile(chain.phi_draws,0.025),
+                  ci_high=quantile(chain.phi_draws,0.975)),
+                          (parameter="sigma_eta",true_value=params.sigma_eta,
+                                   post_mean=mean(chain.sigmaeta_draws),
+         ci_low=quantile(chain.sigmaeta_draws,0.025),
+                  ci_high=quantile(chain.sigmaeta_draws,0.975)),
+    ]
+    return [(parameter=r.parameter,
+                 true_value=round(r.true_value,digits=4),
+                              post_mean=round(r.post_mean,digits=4),
+             ci_low=round(r.ci_low,digits=4),
+                          ci_high=round(r.ci_high,digits=4)) for r in rows]
+end
+</code></pre>
+</body>
+</html>
